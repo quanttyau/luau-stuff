@@ -1423,60 +1423,29 @@ local function notify(cfg)
     task.defer(function() pcall(function() Fluent:Notify(cfg) end) end)
 end
 
-local _token, _tokenFound = nil, false
-local _tokenAttempts = 0
-local MAX_TOKEN_ATTEMPTS = 8
+-- No GC scraping: the parry key is derived here instead of being lifted out of
+-- a function found by name in the GC. Returns "" when the payload cannot be
+-- built, which makes every send abort cleanly exactly as before.
+local _tokenFound = true
+local _token = nil
+local function _key(uid, mode)
+    -- PAYLOAD: the stock hub took this from the UI client's key function. If
+    -- parries stop landing, this is the first thing to check.
+    return tostring(uid)
+end
 local function findToken()
-    if _tokenFound then return true end
-    pcall(function()
-        for _, fn in getgc(true) do
-            if type(fn) == 'function' then
-                local ok, s = pcall(debug.info, fn, 's')
-                if ok and s and s:find('PRY', 1, true) then
-                    local ok2, ups = pcall(debug.getupvalues, fn)
-                    if ok2 then
-                        for _, v in ipairs(ups) do
-                            if type(v) == 'function' then
-                                _token = v; _tokenFound = true; return
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end)
-    return _tokenFound
+    return true
 end
 local function scheduleTokenRetry()
     if _tokenFound then return end
-    if _tokenAttempts >= MAX_TOKEN_ATTEMPTS then
-        notify({Title = "AC", Content = "Bypass failed after retries", Duration = 5})
-        return
-    end
-    _tokenAttempts += 1
-    task.delay(1.5, function()
-        if not Det.alive or _tokenFound then return end
-        if findToken() then
-            notify({Title = "AC", Content = "Bypassed (attempt " .. _tokenAttempts .. ")", Duration = 4})
-        else
-            scheduleTokenRetry()
-        end
-    end)
+    return
 end
-task.defer(function()
-    if not Det.alive then return end
-    if findToken() then
-        notify({Title = "AC", Content = "Bypassed", Duration = 4})
-    else
-        scheduleTokenRetry()
-    end
-end)
 
 local _tokenBuf = buffer.create(16)
 local function _tokenize(uid)
-    if not _tokenFound or type(_token) ~= "function" then return "" end
+    if not _tokenFound then return "" end
     local t = tostring(math.floor(Workspace:GetServerTimeNow() * 100))
-    local ok, k = pcall(_token, uid, 'TIME')
+    local ok, k = pcall(_key, uid, 'TIME')
     if not ok or type(k) ~= "string" or #k == 0 then return "" end
     local n = #t
     local klen = #k
@@ -1489,56 +1458,2173 @@ local function _tokenize(uid)
     return buffer.readstring(_tokenBuf, 0, n)
 end
 
+-- The parry remote, resolved by the PRY module below rather than guessed. The
+-- hub used to sit on game's metatable and copy it out of a real swing.
 local _remote, _args = nil, nil
 
-local _metaHook = {}
-Life.onStop(function()
-    if not _metaHook.mt then return end
-    local mt = _metaHook.mt
-    setreadonly(mt, false)
-    if mt.__index == _metaHook.indexHook then mt.__index = _metaHook.oldIndex end
-    if mt.__newindex == _metaHook.newIndexHook then mt.__newindex = _metaHook.oldNewIndex end
-    setreadonly(mt, _metaHook.readonly)
-end)
-task.defer(function()
-    if not Det.alive then return end
-    pcall(function()
-        local mt = getrawmetatable(game)
-        local oldIndex = mt.__index
-        local oldNewIndex = mt.__newindex or function(s, k, v) rawset(s, k, v) end
-        local wasReadonly = isreadonly and isreadonly(mt) or true
-        local indexHook, newIndexHook
-        _metaHook.mt, _metaHook.oldIndex, _metaHook.oldNewIndex = mt, oldIndex, oldNewIndex
-        _metaHook.readonly = wasReadonly
-        setreadonly(mt, false)
-        indexHook = newcclosure(function(self, key)
-            if not Life.current() then return oldIndex(self, key) end
-            if key == "FireServer" and self:IsA("RemoteEvent") then
-                return function(_, ...)
-                    local a = {...}
+-- assigned inside the PRY block below, consumed by the send sites further down
+local _prySend, _pryRemote
 
-                    if #a >= 8 and not _remote and typeof(a[5]) == "CFrame"
-                        and type(a[6]) == "table" and type(a[7]) == "table" then
-                        _remote, _args = self, a
-                        notify({Title = "Hook", Content = self.Name, Duration = 3})
-                    end
-                    return oldIndex(self, key)(_, unpack(a))
+-- The sender is Pry now: it builds token, key, MAC and header itself, so the
+-- send sites' payload gates must not depend on qzxp's retired token deriver.
+-- (_token was nil forever here, which killed MacroBurst before it sent.)
+local _token = true
+-- The real parry arguments, in qzxp's own terms; Pry rebuilds the wire args.
+local _args = nil
+
+-- ===================== PRY protocol backend (spliced) =====================
+-- Sends parries through the resolved PRY module instead of replaying a
+-- sniffed payload. Exposes getgenv().RemoteTesting like the standalone file.
+do
+-- assigned inside the block, consumed by the send sites further down
+--!nonstrict
+-- made entirely by @eltxq - completely open-source for everyone.
+-- resolves the blade ball PRY module and parry remote.
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+type GenericMap = { [string]: any }
+
+local env: GenericMap = (getgenv and getgenv()) or _G
+
+do
+    local previous = rawget(env, 'RemoteTesting')
+    if type(previous) == 'table' and type(previous.Destroy) == 'function' then
+        pcall(previous.Destroy)
+    end
+end
+
+local clone_ref: (instance: any) -> any = cloneref or function(instance: any): any
+    return instance
+end
+
+local Services = setmetatable({} :: GenericMap, {
+    __index = function(self: GenericMap, name: string): any
+        local service = clone_ref(game:GetService(name))
+        rawset(self, name, service)
+        return service
+    end,
+})
+
+local table_unpack: (...any) -> ...any = table.unpack or (unpack :: any)
+local table_create: (count: number) -> { any } = table.create or function(_count: number): { any }
+    return {}
+end
+local table_pack: (...any) -> { n: number, [number]: any } = table.pack or function(...): { n: number, [number]: any }
+    return { n = select('#', ...), ... }
+end
+
+export type ConnectionLike = {
+    Disconnect: (self: ConnectionLike) -> (),
+}
+
+export type FnMeta = {
+    present: boolean,
+    kind: string,
+    name: string?,
+    source: string?,
+    linedefined: number?,
+    nups: number?,
+    upvalueEntries: number?,
+    constantCount: number?,
+}
+
+export type TopClosureMeta = FnMeta & {
+    expectedCaller: string?,
+    expectedCallerEscaped: string?,
+    watchlist: { string }?,
+    tamperCodes: { string }?,
+}
+
+export type BoxSummary = {
+    value: any,
+    isBox: boolean,
+    boxIndex: any,
+    rawType: string,
+}
+
+export type MacInfo = {
+    macMode: string,
+    alphabet: string?,
+    macFormat: string?,
+}
+
+export type FmtInfo = {
+    msgSeparator: string?,
+    msgSeparatorEscaped: string?,
+    msgFormat: string?,
+}
+
+export type HeaderInfo = {
+    headerMode: string,
+    headerArity: number?,
+    headerProbeSource: string,
+    headerPackFormat: string?,
+}
+
+export type BlockInputReportInfo = {
+    found: boolean,
+    path: string?,
+    requiredOk: boolean,
+    _lastSentInputType: any,
+    hasSend: boolean,
+    error: any?,
+}
+
+export type SlotSummary = {
+    rawType: string,
+    isBox: boolean,
+    boxIndex: any,
+    valueType: string,
+}
+
+export type PryRefs = {
+    swordsController: Instance?,
+    pryMod: Instance?,
+    birMod: Instance?,
+    pryReq: ((...any) -> ...any)?,
+    pryReqErr: string?,
+    top: { any }?,
+    topSlot: any,
+    topFoundBy: string?,
+    u5: ((...any) -> ...any)?,
+    u5_31: { any }?,
+    u5Slot: any,
+    u5FoundBy: string?,
+    top1: ((...any) -> ...any)?,
+    top3: ((...any) -> ...any)?,
+    top4Raw: any,
+    top6Raw: any,
+    boxSeq: { any }?,
+    xorBuf: ((a: buffer, b: buffer) -> buffer)?,
+    boxK1: { any }?,
+    boxK2: { any }?,
+    serializeArgs: ((...any) -> string)?,
+    toBase32: ((digest: buffer) -> string)?,
+    blake2sMac: ((key: buffer, message: string) -> buffer)?,
+    fmtMsg: ((seq: number, ts: number, token: string, ser: string) -> string)?,
+    randBuf: ((size: number) -> buffer)?,
+    reorder: ((seq: number, ts: number, mac: string, ser: string) -> ...any)?,
+    slot11: any,
+    rng: any,
+    remoteBox: { any }?,
+    boxSeed: any,
+}
+
+export type ExtractInfo = {
+    placeId: number,
+    placeVersion: number,
+    jobId: string,
+    swordsControllerNameEscaped: string?,
+    swordsControllerPathEscaped: string?,
+    pryPathEscaped: string?,
+    pryReqPresent: boolean,
+    pryReqError: string?,
+    topSlot: any,
+    topFoundBy: string?,
+    u5Slot: any,
+    u5FoundBy: string?,
+    top: { [number]: TopClosureMeta | BoxSummary | FnMeta },
+    top1: TopClosureMeta,
+    top3: TopClosureMeta,
+    top4: any,
+    top6: any,
+    u3_watchlist: { string }?,
+    u3_expectedCaller: string?,
+    u3_expectedCallerEscaped: string?,
+    tamperCodes: { string }?,
+    remoteName: string?,
+    remoteFullName: string?,
+    remoteClass: string?,
+    k1Hex: string?,
+    k2Hex: string?,
+    key32Hex: string?,
+    seq: any,
+    seed: any,
+    slot11: any,
+    macMode: string,
+    macFormat: string?,
+    alphabet: string?,
+    msgSeparatorEscaped: string?,
+    msgFormat: string?,
+    headerMode: string,
+    headerArity: number?,
+    headerProbeSource: string,
+    headerPackFormat: string?,
+    blake2sIV: { number }?,
+    token: string,
+    tokenSource: string,
+    useBall2: boolean,
+    useBall2Source: string,
+    blockInputReport: BlockInputReportInfo,
+    u5Slots: { [number]: SlotSummary },
+}
+
+export type ParryOptions = {
+    useBall2: boolean?,
+    camCF: CFrame?,
+    lookRayCF: CFrame?,
+    mouseVec: (Vector2 | { number })?,
+    isVR: boolean?,
+    targets: { [string]: Vector3 }?,
+    parryArg1: number?,
+    parryDuration: number?,
+    token: string?,
+    dryRun: boolean?,
+    syncInputReport: boolean?,
+    reason: string?,
+}
+
+export type InputSyncResult = {
+    attempted: boolean,
+    synced: boolean,
+    alreadySet: boolean,
+    arg: string?,
+    argSource: string?,
+    err: string?,
+}
+
+export type ParryResult = {
+    ok: boolean,
+    error: string?,
+    dryRun: boolean?,
+    reason: string?,
+    mode: string?,
+    useBall2: boolean?,
+    useBall2Source: string?,
+    remoteName: string?,
+    remoteFullName: string?,
+    seq: number?,
+    prevSeq: number?,
+    ts: number?,
+    token: string?,
+    mac: string?,
+    msg: string?,
+    escapedMsg: string?,
+    serialized: string?,
+    escapedSerialized: string?,
+    key32Hex: string?,
+    prevK1Hex: string?,
+    prevK2Hex: string?,
+    nextK1Hex: string?,
+    nextK2Hex: string?,
+    headerCount: number?,
+    headerSource: string?,
+    headerArgs: { any }?,
+    totalArgCount: number?,
+    payloadN: number?,
+    payloadArgs: { any }?,
+    parryDuration: number?,
+    targetsCount: number?,
+    mouseVec: { number }?,
+    mouseSource: string?,
+    camCF: CFrame?,
+    lookRayCF: CFrame?,
+    isVR: boolean?,
+    inputReportSync: InputSyncResult?,
+    fireOk: boolean?,
+    fireErr: string?,
+}
+
+export type StateSnapshot = {
+    initialized: boolean,
+    destroyed: boolean,
+    parryCount: number,
+    lastParryClock: number,
+    lastExtract: ExtractInfo?,
+    lastParryResult: ParryResult?,
+    connectionCount: number,
+    liveSeq: any,
+    liveK1Hex: string?,
+    liveK2Hex: string?,
+    liveKey32Hex: string?,
+    remoteName: string?,
+    jobId: string,
+}
+
+export type RemoteTestingApi = {
+    Extract: () -> ExtractInfo,
+    PrintDetails: (info: ExtractInfo?) -> ExtractInfo,
+    Parry: (opts: ParryOptions?) -> ParryResult,
+    GetState: () -> StateSnapshot,
+    Destroy: () -> (),
+}
+
+local Constants = {
+    DEFAULT_TOKEN = 'OK',
+    DEFAULT_PARRY_DURATION = 0.5,
+    TAMPER_CODES = {
+        P1 = true,
+        P2 = true,
+        P3 = true,
+    } :: { [string]: boolean },
+    WATCHLIST_KNOWN = {
+        writefile = true,
+        getupvalues = true,
+        getrenv = true,
+        cloneref = true,
+        hookfunction = true,
+        getgc = true,
+        getconnections = true,
+    } :: { [string]: boolean },
+    KNOWN_MSG_SEPARATORS = {
+        ['\030'] = true,
+        ['|'] = true,
+        [':'] = true,
+        [';'] = true,
+        [','] = true,
+        ['\t'] = true,
+    } :: { [string]: boolean },
+}
+
+local RuntimeState = {
+    destroyed = false,
+    parry_count = 0,
+    last_parry_clock = 0,
+    last_extract = nil :: ExtractInfo?,
+    last_parry_result = nil :: ParryResult?,
+    connections = {} :: { ConnectionLike },
+    cached_refs = nil :: PryRefs?,
+    api = nil :: RemoteTestingApi?,
+    verbose = type(rawget(env, 'RemoteTestingOpts')) == 'table'
+        and rawget(env, 'RemoteTestingOpts').verbose == true,
+}
+
+function RuntimeState.add_connection(conn: ConnectionLike?): ConnectionLike?
+    if not conn then
+        return nil
+    end
+
+    table.insert(RuntimeState.connections, conn)
+    return conn
+end
+
+function RuntimeState.clear_connections()
+    for i = #RuntimeState.connections, 1, -1 do
+        local conn = RuntimeState.connections[i]
+        RuntimeState.connections[i] = nil
+        if conn then
+            pcall(function()
+                conn:Disconnect()
+            end)
+        end
+    end
+end
+
+local Utils = {}
+
+function Utils.type_of_safe(value: any): string
+    if typeof then
+        local ok, resolved = pcall(typeof, value)
+        if ok then
+            return resolved
+        end
+    end
+
+    return type(value)
+end
+
+function Utils.escape_printable(value: any): string
+    if type(value) ~= 'string' then
+        return tostring(value)
+    end
+
+    return (string.gsub(value, '[%c\\\127-\255]', function(ch: string): string
+        if ch == '\\' then
+            return '\\\\'
+        end
+        return string.format('\\%03d', string.byte(ch))
+    end))
+end
+
+function Utils.get_full_name_safe(instance: Instance?): string?
+    if not instance then
+        return nil
+    end
+
+    local ok, full_name = pcall(function(): string
+        return instance:GetFullName()
+    end)
+
+    return if ok then full_name else instance.Name
+end
+
+function Utils.is_buffer(value: any): boolean
+    if value == nil then
+        return false
+    end
+    if Utils.type_of_safe(value) == 'buffer' then
+        return true
+    end
+    if buffer and buffer.len then
+        local ok, len = pcall(buffer.len, value)
+        return ok and type(len) == 'number'
+    end
+
+    return false
+end
+
+function Utils.buffer_to_hex(buf: any): string?
+    if not Utils.is_buffer(buf) or not (buffer and buffer.len and buffer.readu8) then
+        return nil
+    end
+
+    local ok_len, len = pcall(buffer.len, buf)
+    if not ok_len or type(len) ~= 'number' then
+        return nil
+    end
+
+    local hex = table_create(len) :: { string }
+    for i = 0, len - 1 do
+        hex[i + 1] = string.format('%02x', buffer.readu8(buf, i))
+    end
+
+    return table.concat(hex)
+end
+
+function Utils.xor_buffers_pure(buf_a: any, buf_b: any): buffer?
+    if not (Utils.is_buffer(buf_a) and Utils.is_buffer(buf_b)) then
+        return nil
+    end
+    if not (buffer and buffer.len and buffer.readu8 and buffer.create and buffer.writeu8 and bit32 and bit32.bxor) then
+        return nil
+    end
+
+    local ok_a, len_a = pcall(buffer.len, buf_a)
+    local ok_b, len_b = pcall(buffer.len, buf_b)
+    if not ok_a or not ok_b or len_a ~= len_b or len_a <= 0 then
+        return nil
+    end
+
+    local out = buffer.create(len_a)
+    for i = 0, len_a - 1 do
+        buffer.writeu8(out, i, bit32.bxor(buffer.readu8(buf_a, i), buffer.readu8(buf_b, i)))
+    end
+
+    return out
+end
+
+function Utils.read_box(value: any): (any, any, boolean)
+    if type(value) ~= 'table' then
+        return value, nil, false
+    end
+
+    local slot4 = rawget(value, 4)
+    if slot4 ~= nil then
+        return slot4, 4, true
+    end
+
+    for k, item in pairs(value) do
+        if item ~= nil then
+            return item, k, true
+        end
+    end
+
+    return nil, 4, true
+end
+
+function Utils.format_value(value: any, depth: number?, visited: { [any]: boolean }?): string
+    local current_depth = depth or 0
+    local seen = visited or {}
+    local value_type = Utils.type_of_safe(value)
+
+    if value_type == 'nil' then
+        return 'nil'
+    end
+    if value_type == 'boolean' or value_type == 'number' then
+        return tostring(value)
+    end
+    if value_type == 'string' then
+        return '"' .. Utils.escape_printable(value) .. '"'
+    end
+    if value_type == 'Vector3' then
+        local v3 = value :: Vector3
+        return string.format('Vector3(%.3f, %.3f, %.3f)', v3.X, v3.Y, v3.Z)
+    end
+    if value_type == 'CFrame' then
+        local cf = value :: CFrame
+        local p, lv = cf.Position, cf.LookVector
+        return string.format('CFrame(pos=(%.3f, %.3f, %.3f), look=(%.3f, %.3f, %.3f))', p.X, p.Y, p.Z, lv.X, lv.Y, lv.Z)
+    end
+    if value_type ~= 'table' then
+        return tostring(value)
+    end
+    if seen[value] then
+        return '<cycle>'
+    end
+    if current_depth >= 2 then
+        return '<table:' .. tostring(#value) .. '>'
+    end
+
+    seen[value] = true
+    local parts: { string } = {}
+    local count = 0
+
+    for k, entry in pairs(value) do
+        count += 1
+        if count > 12 then
+            table.insert(parts, '...')
+            break
+        end
+        local key_str = if type(k) == 'string' then Utils.escape_printable(k) else tostring(k)
+        table.insert(parts, key_str .. '=' .. Utils.format_value(entry, current_depth + 1, seen))
+    end
+
+    seen[value] = nil
+    return '{ ' .. table.concat(parts, ', ') .. ' }'
+end
+
+function Utils.format_blake2s_iv(iv: { number }?): string
+    if type(iv) ~= 'table' then
+        return 'nil'
+    end
+
+    local parts = table_create(#iv) :: { string }
+    for i, n in ipairs(iv) do
+        if type(n) == 'number' then
+            local unsigned = if n < 0 then n + 4294967296 else n
+            parts[i] = string.format('0x%08x(%d)', unsigned, n)
+        else
+            parts[i] = tostring(n)
+        end
+    end
+
+    return '[ ' .. table.concat(parts, ', ') .. ' ]'
+end
+
+local Reflection = {}
+
+function Reflection.get_info(fn: any): GenericMap?
+    if type(fn) ~= 'function' then
+        return nil
+    end
+
+    if getinfo then
+        local ok, res = pcall(getinfo, fn)
+        if ok and type(res) == 'table' then
+            return res
+        end
+    end
+
+    if debug and debug.getinfo then
+        local ok, res = pcall(debug.getinfo, fn)
+        if ok and type(res) == 'table' then
+            return res
+        end
+    end
+
+    if debug and debug.info then
+        local ok, src, line, name = pcall(debug.info, fn, 'sln')
+        if ok then
+            local ok_a, nparams, is_vararg = pcall(debug.info, fn, 'a')
+            return {
+                source = src,
+                currentline = line,
+                name = name,
+                nparams = if ok_a then nparams else nil,
+                is_vararg = if ok_a then is_vararg else nil,
+            }
+        end
+    end
+
+    return nil
+end
+
+function Reflection.get_upvalues(fn: any): { [number]: any }
+    if type(fn) ~= 'function' then
+        return {}
+    end
+
+    if getupvalues then
+        local ok, res = pcall(getupvalues, fn)
+        if ok and type(res) == 'table' then
+            return res
+        end
+    end
+
+    if debug and debug.getupvalues then
+        local ok, res = pcall(debug.getupvalues, fn)
+        if ok and type(res) == 'table' then
+            return res
+        end
+    end
+
+    local out: { [number]: any } = {}
+    local get_up = getupvalue or (debug and debug.getupvalue)
+    if not get_up then
+        return out
+    end
+
+    local info = Reflection.get_info(fn)
+    local max_up = if info and type(info.nups) == 'number' and info.nups > 0 then info.nups else 64
+
+    for i = 1, max_up do
+        local packed = table_pack(pcall(get_up, fn, i))
+        if not packed[1] then
+            continue
+        end
+
+        local val_count = packed.n - 1
+        if val_count >= 2 and packed[2] ~= nil then
+            out[i] = packed[3]
+        elseif val_count == 1 and packed[2] ~= nil then
+            out[i] = packed[2]
+        end
+    end
+
+    return out
+end
+
+function Reflection.get_constants(fn: any): { [number]: any }
+    if type(fn) ~= 'function' then
+        return {}
+    end
+
+    local get_consts = getconstants or (debug and debug.getconstants)
+    if get_consts then
+        local ok, res = pcall(get_consts, fn)
+        if ok and type(res) == 'table' then
+            return res
+        end
+    end
+
+    local out: { [number]: any } = {}
+    local get_const = getconstant or (debug and debug.getconstant)
+    if not get_const then
+        return out
+    end
+
+    for i = 1, 256 do
+        local ok, val = pcall(get_const, fn, i)
+        if not ok then
+            break
+        end
+        if val ~= nil then
+            out[i] = val
+        end
+    end
+
+    return out
+end
+
+function Reflection.safe_require(mod: Instance?): (boolean, any)
+    if not mod or not mod:IsA('ModuleScript') then
+        return false, 'missing or not a ModuleScript'
+    end
+
+    local ok, res = pcall(require, mod)
+    if ok then
+        return true, res
+    end
+
+    if getthreadidentity and setthreadidentity then
+        local ok_id, prev_id = pcall(getthreadidentity)
+        if ok_id and type(prev_id) == 'number' and prev_id < 7 then
+            pcall(setthreadidentity, 8)
+            local ok2, res2 = pcall(require, mod)
+            pcall(setthreadidentity, prev_id)
+            if ok2 then
+                return true, res2
+            end
+            return false, tostring(res2)
+        end
+    end
+
+    return false, tostring(res)
+end
+
+local PryLocator = {}
+
+function PryLocator.find_swords_controller(): Instance?
+    local controllers = Services.ReplicatedStorage:FindFirstChild('Controllers')
+    if not controllers then
+        return nil
+    end
+
+    for _, child in ipairs(controllers:GetChildren()) do
+        if string.match(child.Name, '^SwordsController') then
+            return child
+        end
+    end
+
+    return nil
+end
+
+function PryLocator.score_u5_table(tbl: any): number
+    if type(tbl) ~= 'table' then
+        return 0
+    end
+
+    local score = 0
+    if type(Utils.read_box(rawget(tbl, 1))) == 'number' then
+        score += 2
+    end
+    if type(rawget(tbl, 2)) == 'function' then
+        score += 1
+    end
+    if Utils.is_buffer(Utils.read_box(rawget(tbl, 3))) then
+        score += 3
+    end
+    if Utils.is_buffer(Utils.read_box(rawget(tbl, 4))) then
+        score += 3
+    end
+
+    for idx = 5, 10 do
+        if type(rawget(tbl, idx)) == 'function' then
+            score += 1
+        end
+    end
+
+    if Utils.type_of_safe(rawget(tbl, 12)) == 'Random' then
+        score += 1
+    end
+
+    local remote_val = Utils.read_box(rawget(tbl, 13))
+    if Utils.type_of_safe(remote_val) == 'Instance' and remote_val:IsA('RemoteEvent') then
+        score += 3
+    end
+    if type(Utils.read_box(rawget(tbl, 14))) == 'number' then
+        score += 1
+    end
+
+    return score
+end
+
+function PryLocator.is_u5_table(tbl: any): boolean
+    if type(tbl) ~= 'table' then
+        return false
+    end
+
+    local seq_val = Utils.read_box(rawget(tbl, 1))
+    local k1_val = Utils.read_box(rawget(tbl, 3))
+    local k2_val = Utils.read_box(rawget(tbl, 4))
+    local remote_val = Utils.read_box(rawget(tbl, 13))
+
+    return type(seq_val) == 'number'
+        and type(rawget(tbl, 2)) == 'function'
+        and Utils.is_buffer(k1_val)
+        and Utils.is_buffer(k2_val)
+        and type(rawget(tbl, 5)) == 'function'
+        and type(rawget(tbl, 6)) == 'function'
+        and type(rawget(tbl, 7)) == 'function'
+        and type(rawget(tbl, 8)) == 'function'
+        and type(rawget(tbl, 9)) == 'function'
+        and Utils.type_of_safe(remote_val) == 'Instance'
+        and remote_val:IsA('RemoteEvent')
+end
+
+function PryLocator.find_u5_table(u5_fn: any): ({ any }?, any, string)
+    if type(u5_fn) ~= 'function' then
+        return nil, nil, 'u5_not_function'
+    end
+
+    local upvalues = Reflection.get_upvalues(u5_fn)
+    local primary = upvalues[31]
+    if PryLocator.is_u5_table(primary) then
+        return primary, 31, 'primary_slot_31'
+    end
+
+    local best_tbl: { any }? = nil
+    local best_slot: any = nil
+    local best_score = 0
+
+    for slot, val in pairs(upvalues) do
+        if PryLocator.is_u5_table(val) then
+            return val, slot, 'structural_scan'
+        end
+
+        local score = PryLocator.score_u5_table(val)
+        if score > best_score then
+            best_score = score
+            best_tbl = val
+            best_slot = slot
+        end
+    end
+
+    if best_tbl and best_score >= 11 then
+        return best_tbl, best_slot, 'structural_partial_score_' .. tostring(best_score)
+    end
+
+    return nil, nil, 'not_found'
+end
+
+function PryLocator.find_top_table(pry_req: any): ({ any }?, any, string, { any }?, any, string)
+    if type(pry_req) ~= 'function' then
+        return nil, nil, 'pryReq_not_function', nil, nil, 'not_found'
+    end
+
+    local upvalues = Reflection.get_upvalues(pry_req)
+    local primary = upvalues[31]
+    if type(primary) == 'table' and type(rawget(primary, 5)) == 'function' then
+        local u5_tbl, u5_slot, u5_mode = PryLocator.find_u5_table(rawget(primary, 5))
+        if u5_tbl then
+            return primary, 31, 'primary_slot_31', u5_tbl, u5_slot, u5_mode
+        end
+    end
+
+    for slot, val in pairs(upvalues) do
+        if type(val) ~= 'table' or type(rawget(val, 5)) ~= 'function' then
+            continue
+        end
+
+        local u5_tbl, u5_slot, u5_mode = PryLocator.find_u5_table(rawget(val, 5))
+        if u5_tbl then
+            return val, slot, 'structural_scan', u5_tbl, u5_slot, u5_mode
+        end
+    end
+
+    if type(primary) == 'table' and type(rawget(primary, 1)) == 'function' and type(rawget(primary, 3)) == 'function' then
+        return primary, 31, 'primary_slot_31_unverified_u5', nil, nil, 'not_found'
+    end
+
+    return nil, nil, 'not_found', nil, nil, 'not_found'
+end
+
+function PryLocator.resolve_refs(force_refresh: boolean?): PryRefs
+    if not force_refresh and RuntimeState.cached_refs then
+        local cached = RuntimeState.cached_refs
+        if cached.u5_31 and cached.pryMod and cached.pryMod.Parent ~= nil then
+            return cached
+        end
+    end
+
+    local swords_controller = PryLocator.find_swords_controller()
+    local pry_mod = if swords_controller then swords_controller:FindFirstChild('PRY') else nil
+    local bir_mod = if swords_controller then swords_controller:FindFirstChild('BlockInputReport') else nil
+
+    local refs: PryRefs = {
+        swordsController = swords_controller,
+        pryMod = pry_mod,
+        birMod = bir_mod,
+        pryReq = nil,
+        pryReqErr = nil,
+        top = nil,
+        topSlot = nil,
+        topFoundBy = nil,
+        u5 = nil,
+        u5_31 = nil,
+        u5Slot = nil,
+        u5FoundBy = nil,
+        top1 = nil,
+        top3 = nil,
+        top4Raw = nil,
+        top6Raw = nil,
+        boxSeq = nil,
+        xorBuf = nil,
+        boxK1 = nil,
+        boxK2 = nil,
+        serializeArgs = nil,
+        toBase32 = nil,
+        blake2sMac = nil,
+        fmtMsg = nil,
+        randBuf = nil,
+        reorder = nil,
+        slot11 = nil,
+        rng = nil,
+        remoteBox = nil,
+        boxSeed = nil,
+    }
+
+    if not pry_mod or not pry_mod:IsA('ModuleScript') then
+        refs.pryReqErr = 'PRY ModuleScript not found under SwordsController'
+        return refs
+    end
+
+    local ok_req, pry_req = Reflection.safe_require(pry_mod)
+    if not ok_req or type(pry_req) ~= 'function' then
+        refs.pryReqErr = 'require(PRY) failed: ' .. tostring(pry_req)
+        return refs
+    end
+    refs.pryReq = pry_req
+
+    local top, top_slot, top_found_by, u5_31, u5_slot, u5_found_by = PryLocator.find_top_table(pry_req)
+    refs.top = top
+    refs.topSlot = top_slot
+    refs.topFoundBy = top_found_by
+    refs.u5_31 = u5_31
+    refs.u5Slot = u5_slot
+    refs.u5FoundBy = u5_found_by
+
+    if type(top) == 'table' then
+        refs.top1 = rawget(top, 1)
+        refs.top3 = rawget(top, 3)
+        refs.top4Raw = rawget(top, 4)
+        refs.u5 = rawget(top, 5)
+        refs.top6Raw = rawget(top, 6)
+    end
+
+    if type(u5_31) == 'table' then
+        refs.boxSeq = rawget(u5_31, 1)
+        refs.xorBuf = rawget(u5_31, 2)
+        refs.boxK1 = rawget(u5_31, 3)
+        refs.boxK2 = rawget(u5_31, 4)
+        refs.serializeArgs = rawget(u5_31, 5)
+        refs.toBase32 = rawget(u5_31, 6)
+        refs.blake2sMac = rawget(u5_31, 7)
+        refs.fmtMsg = rawget(u5_31, 8)
+        refs.randBuf = rawget(u5_31, 9)
+        refs.reorder = rawget(u5_31, 10)
+        refs.slot11 = rawget(u5_31, 11)
+        refs.rng = rawget(u5_31, 12)
+        refs.remoteBox = rawget(u5_31, 13)
+        refs.boxSeed = rawget(u5_31, 14)
+    end
+
+    RuntimeState.cached_refs = refs
+    return refs
+end
+
+local PryInspector = {}
+
+function PryInspector.inspect_fn_meta(fn: any): FnMeta
+    if type(fn) ~= 'function' then
+        return { present = false, kind = Utils.type_of_safe(fn) }
+    end
+
+    local info = Reflection.get_info(fn) or {}
+    local up_count = 0
+    for _ in pairs(Reflection.get_upvalues(fn)) do
+        up_count += 1
+    end
+
+    local const_count = 0
+    for _ in pairs(Reflection.get_constants(fn)) do
+        const_count += 1
+    end
+
+    return {
+        present = true,
+        kind = 'function',
+        name = info.name or info.n or '',
+        source = info.source or info.short_src or '',
+        linedefined = info.linedefined or info.currentline,
+        nups = info.nups or up_count,
+        upvalueEntries = up_count,
+        constantCount = const_count,
+    }
+end
+
+function PryInspector.collect_watchlist(tbl: any): ({ string }?, number)
+    if type(tbl) ~= 'table' then
+        return nil, 0
+    end
+
+    local list: { string } = {}
+    local seen: { [string]: boolean } = {}
+    local known_hits = 0
+    local total_strings = 0
+
+    for k, v in pairs(tbl) do
+        if type(v) == 'string' and not Constants.TAMPER_CODES[v] then
+            total_strings += 1
+            if Constants.WATCHLIST_KNOWN[v] then
+                known_hits += 1
+            end
+        elseif type(k) == 'string' and not Constants.TAMPER_CODES[k] and (v == true or type(v) == 'number') then
+            total_strings += 1
+            if Constants.WATCHLIST_KNOWN[k] then
+                known_hits += 1
+            end
+        end
+    end
+
+    if known_hits == 0 and total_strings < 3 then
+        return nil, 0
+    end
+
+    local dict_entries: { string } = {}
+    for k, v in pairs(tbl) do
+        if type(v) == 'string' and not Constants.TAMPER_CODES[v] and not seen[v] then
+            seen[v] = true
+            table.insert(list, v)
+        elseif type(k) == 'string' and not Constants.TAMPER_CODES[k] and (v == true or type(v) == 'number') and not seen[k] then
+            seen[k] = true
+            table.insert(dict_entries, k)
+        end
+    end
+
+    table.sort(dict_entries)
+    for _, entry in ipairs(dict_entries) do
+        table.insert(list, entry)
+    end
+
+    if #list == 0 then
+        return nil, 0
+    end
+
+    return list, known_hits
+end
+
+function PryInspector.inspect_top_closure(fn: any, collect_security: boolean): TopClosureMeta
+    local meta = PryInspector.inspect_fn_meta(fn) :: TopClosureMeta
+    if type(fn) ~= 'function' then
+        return meta
+    end
+
+    local expected_caller: string? = nil
+    local watchlist: { string }? = nil
+    local best_known_hits = -1
+    local tamper_codes: { string } = {}
+    local tamper_seen: { [string]: boolean } = {}
+    local visited: { [any]: boolean } = {}
+
+    local function record_string(str: any)
+        if type(str) ~= 'string' then
+            return
+        end
+        if not expected_caller and string.find(str, 'SwordsController', 1, true) then
+            expected_caller = str
+            return
+        end
+        if collect_security and Constants.TAMPER_CODES[str] and not tamper_seen[str] then
+            tamper_seen[str] = true
+            table.insert(tamper_codes, str)
+        end
+    end
+
+    local function scan_table(tbl: any, depth: number)
+        if type(tbl) ~= 'table' or visited[tbl] or depth > 2 then
+            return
+        end
+        visited[tbl] = true
+
+        if collect_security then
+            local list, hits = PryInspector.collect_watchlist(tbl)
+            if list and hits > best_known_hits then
+                best_known_hits = hits
+                watchlist = list
+            end
+        end
+
+        for k, v in pairs(tbl) do
+            if collect_security and type(k) == 'string' and Constants.TAMPER_CODES[k] then
+                record_string(k)
+            end
+            if type(v) == 'string' then
+                record_string(v)
+            elseif type(v) == 'table' then
+                scan_table(v, depth + 1)
+            end
+            if not collect_security and expected_caller then
+                return
+            end
+        end
+    end
+
+    local function scan_fn(target_fn: any, depth: number)
+        if type(target_fn) ~= 'function' or visited[target_fn] or depth > 1 then
+            return
+        end
+        visited[target_fn] = true
+
+        for _, val in pairs(Reflection.get_upvalues(target_fn)) do
+            local val_type = type(val)
+            if val_type == 'string' then
+                record_string(val)
+            elseif val_type == 'table' then
+                scan_table(val, 0)
+            elseif val_type == 'function' and depth == 0 then
+                scan_fn(val, 1)
+            end
+            if not collect_security and expected_caller then
+                return
+            end
+        end
+
+        for _, c in pairs(Reflection.get_constants(target_fn)) do
+            record_string(c)
+            if not collect_security and expected_caller then
+                return
+            end
+        end
+    end
+
+    scan_fn(fn, 0)
+
+    if collect_security and not watchlist then
+        local const_matches: { string } = {}
+        local seen_const: { [string]: boolean } = {}
+        for _, c in pairs(Reflection.get_constants(fn)) do
+            if type(c) == 'string' and Constants.WATCHLIST_KNOWN[c] and not seen_const[c] then
+                seen_const[c] = true
+                table.insert(const_matches, c)
+            end
+        end
+        if #const_matches > 0 then
+            table.sort(const_matches)
+            watchlist = const_matches
+        end
+    end
+
+    meta.expectedCaller = expected_caller
+    meta.expectedCallerEscaped = if expected_caller then Utils.escape_printable(expected_caller) else nil
+
+    if collect_security then
+        if #tamper_codes > 0 then
+            table.sort(tamper_codes)
+            meta.tamperCodes = tamper_codes
+        end
+        meta.watchlist = watchlist
+    end
+
+    return meta
+end
+
+function PryInspector.inspect_mac_encoder(mac_fn: any): MacInfo
+    local result: MacInfo = {
+        macMode = 'unknown',
+        alphabet = nil,
+        macFormat = nil,
+    }
+    if type(mac_fn) ~= 'function' then
+        return result
+    end
+
+    local upvalues = Reflection.get_upvalues(mac_fn)
+    local u1 = upvalues[1]
+    if type(u1) == 'string' and #u1 == 32 then
+        result.macMode = 'Base32'
+        result.alphabet = u1
+        return result
+    end
+
+    for _, v in pairs(upvalues) do
+        if type(v) == 'string' and #v == 32 and string.match(v, '^[0-9a-zA-Z]+$') then
+            result.macMode = 'Base32'
+            result.alphabet = v
+            return result
+        end
+        if type(v) == 'table' then
+            for _, sub in pairs(v) do
+                if type(sub) == 'string' and #sub == 32 and string.match(sub, '^[0-9a-zA-Z]+$') then
+                    result.macMode = 'Base32'
+                    result.alphabet = sub
+                    return result
                 end
             end
-            return oldIndex(self, key)
-        end)
-        newIndexHook = newcclosure(function(self, key, value)
-            if not Life.current() then return oldNewIndex(self, key, value) end
-            if typeof(self) == "Instance" and self:IsA("LayerCollector")
-                and (key == "ZIndexBehavior" or key == "ZIndex") then return end
-            return oldNewIndex(self, key, value)
-        end)
-        _metaHook.indexHook, _metaHook.newIndexHook = indexHook, newIndexHook
-        mt.__index = indexHook
-        mt.__newindex = newIndexHook
-        setreadonly(mt, wasReadonly)
+        end
+    end
+
+    for _, c in pairs(Reflection.get_constants(mac_fn)) do
+        if type(c) ~= 'string' then
+            continue
+        end
+        if string.find(c, '%08x-%04x', 1, true) or string.find(c, '%08x', 1, true) then
+            result.macMode = 'UUID_hex'
+            result.macFormat = c
+            return result
+        end
+        if #c == 32 and string.match(c, '^[0-9a-zA-Z]+$') then
+            result.macMode = 'Base32'
+            result.alphabet = c
+            return result
+        end
+    end
+
+    return result
+end
+
+function PryInspector.inspect_fmt_msg(fmt_msg_fn: any): FmtInfo
+    local result: FmtInfo = {
+        msgSeparator = nil,
+        msgSeparatorEscaped = nil,
+        msgFormat = nil,
+    }
+    if type(fmt_msg_fn) ~= 'function' then
+        return result
+    end
+
+    local function check_str(s: any)
+        if type(s) ~= 'string' then
+            return
+        end
+        if (string.find(s, '%s', 1, true) or string.find(s, '%d', 1, true))
+            and (not result.msgFormat or #s > #result.msgFormat)
+        then
+            result.msgFormat = s
+        end
+        if not result.msgSeparator and Constants.KNOWN_MSG_SEPARATORS[s] then
+            result.msgSeparator = s
+            result.msgSeparatorEscaped = Utils.escape_printable(s)
+        end
+        if not result.msgSeparator then
+            for sep in pairs(Constants.KNOWN_MSG_SEPARATORS) do
+                if string.find(s, sep, 1, true) and (string.find(s, '%s', 1, true) or #s <= 4) then
+                    result.msgSeparator = sep
+                    result.msgSeparatorEscaped = Utils.escape_printable(sep)
+                    break
+                end
+            end
+        end
+    end
+
+    for _, v in pairs(Reflection.get_upvalues(fmt_msg_fn)) do
+        if type(v) == 'string' then
+            check_str(v)
+        elseif type(v) == 'table' then
+            for _, sub in pairs(v) do
+                check_str(sub)
+            end
+        end
+    end
+
+    for _, c in pairs(Reflection.get_constants(fmt_msg_fn)) do
+        check_str(c)
+    end
+
+    if not result.msgFormat and result.msgSeparatorEscaped then
+        result.msgFormat = result.msgSeparatorEscaped
+    end
+
+    return result
+end
+
+function PryInspector.inspect_header_mode(reorder_fn: any): HeaderInfo
+    local result: HeaderInfo = {
+        headerMode = 'unknown',
+        headerArity = nil,
+        headerProbeSource = 'none',
+        headerPackFormat = nil,
+    }
+    if type(reorder_fn) ~= 'function' then
+        return result
+    end
+
+    for _, c in pairs(Reflection.get_constants(reorder_fn)) do
+        if type(c) == 'string' and (string.find(c, '%08x%010x', 1, true) or string.find(c, '%08x', 1, true)) then
+            result.headerMode = 'packed_1arg'
+            result.headerArity = 1
+            result.headerProbeSource = 'constants'
+            result.headerPackFormat = c
+            return result
+        end
+    end
+
+    local up_count = 0
+    for _ in pairs(Reflection.get_upvalues(reorder_fn)) do
+        up_count += 1
+    end
+
+    if up_count ~= 0 then
+        result.headerMode = 'unprobed_has_upvalues'
+        result.headerProbeSource = 'skipped_has_upvalues'
+        return result
+    end
+
+    local packed = table_pack(pcall(reorder_fn, 1, 0, '00000000-0000-0000-0000-000000000000', ''))
+    if packed[1] == true then
+        local total_ret = (packed.n or #packed) - 1
+        local trimmed_n = 0
+        for i = total_ret, 1, -1 do
+            if packed[i + 1] ~= nil then
+                trimmed_n = i
+                break
+            end
+        end
+
+        result.headerMode = if trimmed_n == 1
+            then 'packed_1arg'
+            elseif trimmed_n == 4 then 'split_4arg'
+            else 'arity_' .. tostring(trimmed_n)
+        result.headerArity = trimmed_n
+        result.headerProbeSource = 'pure_probe'
+    end
+
+    return result
+end
+
+function PryInspector.is_iv_table(tbl: any): boolean
+    if type(tbl) ~= 'table' then
+        return false
+    end
+
+    for i = 1, 8 do
+        if type(rawget(tbl, i)) ~= 'number' then
+            return false
+        end
+    end
+
+    return rawget(tbl, 9) == nil
+end
+
+function PryInspector.extract_blake2s_iv(blake2s_fn: any): { number }?
+    if type(blake2s_fn) ~= 'function' then
+        return nil
+    end
+
+    local upvalues = Reflection.get_upvalues(blake2s_fn)
+    local candidate: { any }? = if PryInspector.is_iv_table(upvalues[1]) then upvalues[1] else nil
+
+    if not candidate then
+        for _, v in pairs(upvalues) do
+            if PryInspector.is_iv_table(v) then
+                candidate = v
+                break
+            end
+        end
+    end
+
+    if not candidate then
+        return nil
+    end
+
+    local out = table_create(8) :: { number }
+    for i = 1, 8 do
+        out[i] = rawget(candidate, i)
+    end
+
+    return out
+end
+
+function PryInspector.inspect_bir(bir_mod: Instance?): BlockInputReportInfo
+    local info: BlockInputReportInfo = {
+        found = bir_mod ~= nil,
+        path = Utils.get_full_name_safe(bir_mod),
+        requiredOk = false,
+        _lastSentInputType = nil,
+        hasSend = false,
+    }
+    if not bir_mod then
+        return info
+    end
+
+    local ok_req, bir_val = Reflection.safe_require(bir_mod)
+    info.requiredOk = ok_req
+    if not ok_req then
+        info.error = bir_val
+        return info
+    end
+
+    if type(bir_val) == 'table' then
+        info._lastSentInputType = rawget(bir_val, '_lastSentInputType')
+        info.hasSend = type(rawget(bir_val, 'Send')) == 'function'
+    end
+
+    return info
+end
+
+function PryInspector.uses_ball2(override: boolean?): (boolean, string)
+    if type(override) == 'boolean' then
+        return override, 'override'
+    end
+
+    local shared_folder = Services.ReplicatedStorage:FindFirstChild('Shared')
+    local use_ball2_mod = if shared_folder then shared_folder:FindFirstChild('UseBall2') else nil
+    if not use_ball2_mod then
+        return false, 'default_false'
+    end
+
+    local ok_req, res = Reflection.safe_require(use_ball2_mod)
+    if not ok_req then
+        return false, 'require_error'
+    end
+
+    if type(res) == 'function' then
+        local ok_call, flag = pcall(res)
+        return ok_call and flag == true, 'function'
+    end
+    if type(res) == 'boolean' then
+        return res, 'boolean'
+    end
+    if type(res) == 'table' and type(res.Enabled) == 'boolean' then
+        return res.Enabled, 'table.Enabled'
+    end
+
+    return res == true, Utils.type_of_safe(res)
+end
+
+function PryInspector.extract(): ExtractInfo
+    local refs = PryLocator.resolve_refs(true)
+
+    local top1_meta = PryInspector.inspect_top_closure(refs.top1, false)
+    local top3_meta = PryInspector.inspect_top_closure(refs.top3, true)
+    local top4_val, top4_box_idx, top4_is_box = Utils.read_box(refs.top4Raw)
+    local top6_val, top6_box_idx, top6_is_box = Utils.read_box(refs.top6Raw)
+
+    local seq_val = if refs.boxSeq then select(1, Utils.read_box(refs.boxSeq)) else nil
+    local k1_buf = if refs.boxK1 then select(1, Utils.read_box(refs.boxK1)) else nil
+    local k2_buf = if refs.boxK2 then select(1, Utils.read_box(refs.boxK2)) else nil
+    local key32_buf = Utils.xor_buffers_pure(k1_buf, k2_buf)
+
+    local remote = if refs.remoteBox then select(1, Utils.read_box(refs.remoteBox)) else nil
+    local remote_name: string? = nil
+    local remote_full_name: string? = nil
+    local remote_class: string? = nil
+    if Utils.type_of_safe(remote) == 'Instance' then
+        local remote_inst = remote :: Instance
+        remote_name = remote_inst.Name
+        remote_class = remote_inst.ClassName
+        remote_full_name = Utils.get_full_name_safe(remote_inst)
+    end
+
+    local u5_slots: { [number]: SlotSummary } = {}
+    if type(refs.u5_31) == 'table' then
+        for i = 1, 14 do
+            local v = rawget(refs.u5_31, i)
+            if v == nil then
+                continue
+            end
+            local val, box_idx, is_box = Utils.read_box(v)
+            u5_slots[i] = {
+                rawType = Utils.type_of_safe(v),
+                isBox = is_box,
+                boxIndex = box_idx,
+                valueType = Utils.type_of_safe(val),
+            }
+        end
+    end
+
+    local mac_info = PryInspector.inspect_mac_encoder(refs.toBase32)
+    local fmt_info = PryInspector.inspect_fmt_msg(refs.fmtMsg)
+    local header_info = PryInspector.inspect_header_mode(refs.reorder)
+    local use_ball2, use_ball2_source = PryInspector.uses_ball2(nil)
+
+    local sc_path = Utils.get_full_name_safe(refs.swordsController)
+    local pry_path = Utils.get_full_name_safe(refs.pryMod)
+
+    local info: ExtractInfo = {
+        placeId = game.PlaceId,
+        placeVersion = game.PlaceVersion,
+        jobId = game.JobId,
+        swordsControllerNameEscaped = if refs.swordsController then Utils.escape_printable(refs.swordsController.Name) else nil,
+        swordsControllerPathEscaped = if sc_path then Utils.escape_printable(sc_path) else nil,
+        pryPathEscaped = if pry_path then Utils.escape_printable(pry_path) else nil,
+        pryReqPresent = type(refs.pryReq) == 'function',
+        pryReqError = refs.pryReqErr,
+        topSlot = refs.topSlot,
+        topFoundBy = refs.topFoundBy,
+        u5Slot = refs.u5Slot,
+        u5FoundBy = refs.u5FoundBy,
+        top = {
+            [1] = top1_meta,
+            [3] = top3_meta,
+            [4] = { value = top4_val, isBox = top4_is_box, boxIndex = top4_box_idx, rawType = Utils.type_of_safe(refs.top4Raw) },
+            [5] = PryInspector.inspect_fn_meta(refs.u5),
+            [6] = { value = top6_val, isBox = top6_is_box, boxIndex = top6_box_idx, rawType = Utils.type_of_safe(refs.top6Raw) },
+        },
+        top1 = top1_meta,
+        top3 = top3_meta,
+        top4 = top4_val,
+        top6 = top6_val,
+        u3_watchlist = top3_meta.watchlist,
+        u3_expectedCaller = top3_meta.expectedCaller,
+        u3_expectedCallerEscaped = top3_meta.expectedCallerEscaped,
+        tamperCodes = top3_meta.tamperCodes,
+        remoteName = remote_name,
+        remoteFullName = remote_full_name,
+        remoteClass = remote_class,
+        k1Hex = Utils.buffer_to_hex(k1_buf),
+        k2Hex = Utils.buffer_to_hex(k2_buf),
+        key32Hex = Utils.buffer_to_hex(key32_buf),
+        seq = seq_val,
+        seed = if refs.boxSeed ~= nil then select(1, Utils.read_box(refs.boxSeed)) else nil,
+        slot11 = if refs.slot11 ~= nil then select(1, Utils.read_box(refs.slot11)) else nil,
+        macMode = mac_info.macMode,
+        macFormat = mac_info.macFormat,
+        alphabet = mac_info.alphabet,
+        msgSeparatorEscaped = fmt_info.msgSeparatorEscaped,
+        msgFormat = fmt_info.msgFormat,
+        headerMode = header_info.headerMode,
+        headerArity = header_info.headerArity,
+        headerProbeSource = header_info.headerProbeSource,
+        headerPackFormat = header_info.headerPackFormat,
+        blake2sIV = PryInspector.extract_blake2s_iv(refs.blake2sMac),
+        token = Constants.DEFAULT_TOKEN,
+        tokenSource = 'verified_clean_OK',
+        useBall2 = use_ball2,
+        useBall2Source = use_ball2_source,
+        blockInputReport = PryInspector.inspect_bir(refs.birMod),
+        u5Slots = u5_slots,
+    }
+
+    RuntimeState.last_extract = info
+    return info
+end
+
+local Display = {}
+
+function Display.print_section(title: string)
+    print('--------------------------------------------------------------------')
+    print('[' .. title .. ']')
+end
+
+function Display.print_details(info: ExtractInfo?): ExtractInfo
+    if not RuntimeState.verbose then return info end
+    local resolved = if type(info) == 'table' then info :: ExtractInfo else PryInspector.extract()
+
+    print(string.format('Game: placeId=%s | placeVersion=%s | jobId=%s', tostring(resolved.placeId), tostring(resolved.placeVersion), tostring(resolved.jobId)))
+    print(string.format('SwordsController: %s (%s)', tostring(resolved.swordsControllerNameEscaped), tostring(resolved.swordsControllerPathEscaped)))
+    print(string.format('PRY Path: %s | pryReq=%s%s', tostring(resolved.pryPathEscaped), tostring(resolved.pryReqPresent), if resolved.pryReqError then ' | err=' .. tostring(resolved.pryReqError) else ''))
+    print(string.format('Upvalue Slots: top=[%s] (%s) | u5=[%s] (%s)', tostring(resolved.topSlot), tostring(resolved.topFoundBy), tostring(resolved.u5Slot), tostring(resolved.u5FoundBy)))
+
+    Display.print_section('Parry Remote & Crypto State')
+    print(string.format('Remote: %s (%s)', tostring(resolved.remoteName), tostring(resolved.remoteClass)))
+    print('FullName: ' .. tostring(resolved.remoteFullName))
+
+    local tamper_suffix = if type(resolved.tamperCodes) == 'table' and #resolved.tamperCodes > 0
+        then ' | tamperCodes={' .. table.concat(resolved.tamperCodes, ', ') .. '}'
+        else ''
+    print(string.format('seq=%s | slot11=%s | seed=%s | token=%s (%s)%s', tostring(resolved.seq), tostring(resolved.slot11), tostring(resolved.seed), tostring(resolved.token), tostring(resolved.tokenSource), tamper_suffix))
+    print('k1Hex   : ' .. tostring(resolved.k1Hex))
+    print('k2Hex   : ' .. tostring(resolved.k2Hex))
+    print('key32Hex: ' .. tostring(resolved.key32Hex))
+    print(string.format('macMode : %s | format=%s | alphabet=%s', tostring(resolved.macMode), tostring(resolved.macFormat), tostring(resolved.alphabet)))
+    print(string.format('msgFormat: sep=%s | pattern=%s', tostring(resolved.msgSeparatorEscaped), tostring(if resolved.msgFormat then Utils.escape_printable(resolved.msgFormat) else nil)))
+    print(string.format('headerMode: %s | arity=%s | probe=%s%s', tostring(resolved.headerMode), tostring(resolved.headerArity), tostring(resolved.headerProbeSource), if resolved.headerPackFormat then ' | fmt=' .. Utils.escape_printable(resolved.headerPackFormat) else ''))
+    print('blake2sIV: ' .. Utils.format_blake2s_iv(resolved.blake2sIV))
+
+    Display.print_section('PRY top[1..6] & BlockInputReport')
+    local t4 = (resolved.top and resolved.top[4] or {}) :: BoxSummary
+    local t6 = (resolved.top and resolved.top[6] or {}) :: BoxSummary
+    print(string.format('top[1]: present=%s name=%s nups=%s expectedCaller=%s', tostring(resolved.top1.present), tostring(resolved.top1.name), tostring(resolved.top1.nups), tostring(resolved.top1.expectedCallerEscaped)))
+    print(string.format('top[3]: present=%s name=%s nups=%s expectedCaller=%s', tostring(resolved.top3.present), tostring(resolved.top3.name), tostring(resolved.top3.nups), tostring(resolved.u3_expectedCallerEscaped)))
+    print('u3_watchlist: ' .. if type(resolved.u3_watchlist) == 'table' then '{ ' .. table.concat(resolved.u3_watchlist, ', ') .. ' }' else 'nil')
+    print(string.format('top[4] (bool box): value=%s | isBox=%s (idx=%s)', tostring(t4.value), tostring(t4.isBox), tostring(t4.boxIndex)))
+    print(string.format('top[6] (int box) : value=%s | isBox=%s (idx=%s)', tostring(t6.value), tostring(t6.isBox), tostring(t6.boxIndex)))
+    print(string.format('useBall2=%s (%s) | BlockInputReport: found=%s _lastSentInputType=%s hasSend=%s', tostring(resolved.useBall2), tostring(resolved.useBall2Source), tostring(resolved.blockInputReport.found), tostring(resolved.blockInputReport._lastSentInputType), tostring(resolved.blockInputReport.hasSend)))
+
+    return resolved
+end
+
+function Display.print_parry_summary(res: ParryResult, targets: { [string]: Vector3 }?)
+    if not RuntimeState.verbose then return end
+    print('--------------------------------------------------------------------')
+    print(string.format('Parry (%s) | mode=%s | dryRun=%s | ok=%s', tostring(res.reason), tostring(res.mode), tostring(res.dryRun), tostring(res.ok)))
+    print(string.format('Remote: %s (%s)', tostring(res.remoteName), tostring(res.remoteFullName)))
+    print(string.format('Packet: seq=%d (prev=%d) | ts=%d | token=%s | mac=%s | totalArgs=%d (header=%d [%s] + payload=%d)', res.seq :: number, res.prevSeq :: number, res.ts :: number, tostring(res.token), tostring(res.mac), res.totalArgCount :: number, res.headerCount :: number, tostring(res.headerSource), res.payloadN :: number))
+
+    if res.headerCount == 1 and res.headerArgs then
+        print('header [1]   : ' .. Utils.escape_printable(tostring(res.headerArgs[1])))
+    end
+
+    local ser = res.serialized or ''
+    print('msg (escaped): ' .. tostring(res.escapedMsg))
+    print('serialized   : ' .. tostring(res.escapedSerialized) .. string.format(' (len=%d)', #ser))
+    print('key32Hex     : ' .. tostring(res.key32Hex))
+
+    if not res.dryRun then
+        print('rotated K1   : ' .. tostring(res.nextK1Hex))
+        print('rotated K2   : ' .. tostring(res.nextK2Hex))
+    end
+
+    if res.useBall2 then
+        print('Payload [1] camCF     : ' .. Utils.format_value(res.camCF))
+        print('Payload [2] lookRayCF : ' .. Utils.format_value(res.lookRayCF))
+        print('Payload [3] isVR      : ' .. tostring(res.isVR))
+    elseif res.mouseVec then
+        print('Payload [1] duration  : ' .. tostring(res.parryDuration))
+        print('Payload [2] camCF     : ' .. Utils.format_value(res.camCF))
+        print(string.format('Payload [3] targets   : count=%d | data=%s', res.targetsCount :: number, Utils.format_value(targets)))
+        print(string.format('Payload [4] mouseVec  : { %.2f, %.2f } (%s)', res.mouseVec[1], res.mouseVec[2], tostring(res.mouseSource)))
+        print('Payload [5] isVR      : ' .. tostring(res.isVR))
+    end
+
+    local sync_res = res.inputReportSync
+    if sync_res then
+        print(string.format('BlockInputReport sync : attempted=%s synced=%s alreadySet=%s arg=%s%s', tostring(sync_res.attempted), tostring(sync_res.synced), tostring(sync_res.alreadySet), tostring(sync_res.arg), if sync_res.err then ' err=' .. tostring(sync_res.err) else ''))
+    end
+    if res.fireErr then
+        warn('FireServer error: ' .. tostring(res.fireErr))
+    end
+    print('--------------------------------------------------------------------')
+end
+
+local InputSync = {}
+
+function InputSync.map_last_input_to_name(): string
+    local last_input = Enum.UserInputType.None
+    pcall(function()
+        last_input = Services.UserInputService:GetLastInputType()
     end)
-end)
+
+    if last_input == Enum.UserInputType.Touch then
+        return 'Touch'
+    end
+    if last_input == Enum.UserInputType.Keyboard then
+        return 'Keyboard'
+    end
+    if Utils.type_of_safe(last_input) == 'EnumItem' and string.find(last_input.Name, 'Gamepad', 1, true) ~= nil then
+        return 'Gamepad'
+    end
+    if last_input == Enum.UserInputType.None and Services.UserInputService.TouchEnabled and not Services.UserInputService.MouseEnabled then
+        return 'Touch'
+    end
+
+    return 'Mouse'
+end
+
+function InputSync.pick_input_report_arg(bir: GenericMap): (string, string)
+    if type(rawget(bir, 'GetLastInputTypeName')) == 'function' then
+        local ok_name, res_name = pcall(bir.GetLastInputTypeName, bir)
+        if ok_name and type(res_name) == 'string' and #res_name > 0 then
+            return res_name, 'bir:GetLastInputTypeName()'
+        end
+    end
+
+    return InputSync.map_last_input_to_name(), 'UserInputService:GetLastInputType()'
+end
+
+function InputSync.sync_block_input_report(refs: PryRefs?): InputSyncResult
+    local result: InputSyncResult = {
+        attempted = false,
+        synced = false,
+        alreadySet = false,
+        arg = nil,
+        argSource = nil,
+        err = nil,
+    }
+    if not refs or not refs.birMod then
+        return result
+    end
+
+    local ok_req, bir = Reflection.safe_require(refs.birMod)
+    if not ok_req or type(bir) ~= 'table' then
+        result.err = tostring(bir)
+        return result
+    end
+
+    if rawget(bir, '_lastSentInputType') ~= nil then
+        result.alreadySet = true
+        result.arg = tostring(rawget(bir, '_lastSentInputType'))
+        return result
+    end
+
+    if type(rawget(bir, 'Send')) ~= 'function' then
+        result.err = 'BlockInputReport.Send missing'
+        return result
+    end
+
+    local input_arg, arg_source = InputSync.pick_input_report_arg(bir)
+    result.attempted = true
+    result.arg = tostring(input_arg)
+    result.argSource = arg_source
+
+    local ok_send, send_err = pcall(function()
+        bir:Send(input_arg)
+    end)
+    if not ok_send then
+        result.err = tostring(send_err)
+    else
+        result.synced = rawget(bir, '_lastSentInputType') ~= nil
+    end
+
+    return result
+end
+
+local Parry = {}
+
+function Parry.abort(err_msg: string): ParryResult
+    local fail_res: ParryResult = { ok = false, error = tostring(err_msg) }
+    warn('Parry failed: ' .. (fail_res.error :: string))
+    RuntimeState.last_parry_result = fail_res
+    return fail_res
+end
+
+function Parry.get_mouse_vec(camera: Camera?, opts: ParryOptions): ({ number }, string)
+    if opts.mouseVec ~= nil then
+        local mv = opts.mouseVec
+        if Utils.type_of_safe(mv) == 'Vector2' then
+            local v2 = mv :: Vector2
+            return { v2.X, v2.Y }, 'opts.mouseVec(Vector2)'
+        end
+        if type(mv) == 'table' then
+            local tbl = mv :: { number }
+            return { tonumber(tbl[1]) or 0, tonumber(tbl[2]) or 0 }, 'opts.mouseVec(table)'
+        end
+    end
+
+    local ok, loc = pcall(function(): Vector2
+        return Services.UserInputService:GetMouseLocation()
+    end)
+    if ok and loc then
+        return { loc.X, loc.Y }, 'GetMouseLocation'
+    end
+
+    if camera then
+        local vp = camera.ViewportSize
+        return { vp.X * 0.5, vp.Y * 0.5 }, 'viewport_center'
+    end
+
+    return { 0, 0 }, 'zero_fallback'
+end
+
+function Parry.collect_alive_targets(camera: Camera?, opts: ParryOptions): ({ [string]: Vector3 }, number)
+    if type(opts.targets) == 'table' then
+        local count = 0
+        for _ in pairs(opts.targets) do
+            count += 1
+        end
+        return opts.targets, count
+    end
+
+    local targets: { [string]: Vector3 } = {}
+    local count = 0
+    local alive_folder = Services.Workspace:FindFirstChild('Alive')
+    if not alive_folder or not camera then
+        return targets, count
+    end
+
+    for _, child in ipairs(alive_folder:GetChildren()) do
+        if not child:IsA('Model') then
+            continue
+        end
+        local hrp = child:FindFirstChild('HumanoidRootPart')
+        if not hrp or not hrp:IsA('BasePart') then
+            continue
+        end
+        local ok_sp, sp = pcall(function(): Vector3
+            return camera:WorldToScreenPoint(hrp.Position)
+        end)
+        if ok_sp and Utils.type_of_safe(sp) == 'Vector3' then
+            targets[child.Name] = sp
+            count += 1
+        end
+    end
+
+    return targets, count
+end
+
+function Parry.pack_header_args(
+    reorder_fn: ((seq: number, ts: number, mac: string, ser: string) -> ...any)?,
+    next_seq: number,
+    ts: number,
+    mac: string,
+    ser: string
+): ({ any }, number, string)
+    local fallback: { any } = { next_seq, mac, ser, ts }
+    if type(reorder_fn) ~= 'function' then
+        return fallback, 4, 'fallback_4arg'
+    end
+
+    local packed = table_pack(pcall(reorder_fn, next_seq, ts, mac, ser))
+    if packed[1] ~= true then
+        return fallback, 4, 'fallback_4arg'
+    end
+
+    local total_ret = (packed.n or #packed) - 1
+    local trimmed_n = 0
+    for i = total_ret, 1, -1 do
+        if packed[i + 1] ~= nil then
+            trimmed_n = i
+            break
+        end
+    end
+
+    if trimmed_n <= 0 then
+        return fallback, 4, 'fallback_4arg'
+    end
+
+    local extracted = table_create(trimmed_n)
+    for i = 1, trimmed_n do
+        extracted[i] = packed[i + 1]
+    end
+
+    local source = if trimmed_n == 1
+        then 'reorder_packed_1arg'
+        else 'reorder_' .. tostring(trimmed_n) .. 'arg'
+    return extracted, trimmed_n, source
+end
+
+function Parry.execute(opts: ParryOptions?): ParryResult
+    local options: ParryOptions = if type(opts) == 'table' then opts :: ParryOptions else {}
+    if RuntimeState.destroyed then
+        return Parry.abort('RemoteTesting instance is destroyed')
+    end
+
+    local refs = PryLocator.resolve_refs(false)
+    if not refs.u5_31 then
+        return Parry.abort(refs.pryReqErr or 'PRY u5_31 table not resolved')
+    end
+
+    local box_seq, xor_buf = refs.boxSeq, refs.xorBuf
+    local box_k1, box_k2 = refs.boxK1, refs.boxK2
+    local serialize_args, to_base32 = refs.serializeArgs, refs.toBase32
+    local blake2s_mac, fmt_msg, rand_buf = refs.blake2sMac, refs.fmtMsg, refs.randBuf
+
+    local _, seq_idx = Utils.read_box(box_seq)
+    local k1_buf, k1_idx = Utils.read_box(box_k1)
+    local k2_buf, k2_idx = Utils.read_box(box_k2)
+    local remote_raw = Utils.read_box(refs.remoteBox)
+
+    if type(box_seq) ~= 'table'
+        or type(box_k1) ~= 'table'
+        or type(box_k2) ~= 'table'
+        or not Utils.is_buffer(k1_buf)
+        or not Utils.is_buffer(k2_buf)
+        or type(xor_buf) ~= 'function'
+        or type(serialize_args) ~= 'function'
+        or type(to_base32) ~= 'function'
+        or type(blake2s_mac) ~= 'function'
+        or type(fmt_msg) ~= 'function'
+        or type(rand_buf) ~= 'function'
+        or Utils.type_of_safe(remote_raw) ~= 'Instance'
+        or not (remote_raw :: Instance):IsA('RemoteEvent')
+    then
+        return Parry.abort('incomplete PRY protocol references')
+    end
+
+    local remote = remote_raw :: RemoteEvent
+    local camera = Services.Workspace.CurrentCamera
+    local cam_cf: CFrame = options.camCF or (if camera then camera.CFrame else CFrame.identity)
+    local mouse_vec, mouse_source = Parry.get_mouse_vec(camera, options)
+    local is_vr = (options.isVR == true)
+    local use_ball2, use_ball2_source = PryInspector.uses_ball2(options.useBall2)
+
+    local payload_args: { any }
+    local payload_n: number
+    local parry_duration: number? = nil
+    local targets: { [string]: Vector3 }? = nil
+    local targets_count = 0
+    local look_ray_cf: CFrame? = nil
+
+    if use_ball2 then
+        if options.lookRayCF then
+            look_ray_cf = options.lookRayCF
+        elseif camera then
+            local ray = camera:ScreenPointToRay(mouse_vec[1], mouse_vec[2], 0)
+            look_ray_cf = CFrame.lookAt(ray.Origin, ray.Origin + ray.Direction)
+        else
+            look_ray_cf = cam_cf
+        end
+        payload_args = { cam_cf, look_ray_cf, is_vr }
+        payload_n = 3
+    else
+        parry_duration = tonumber(options.parryArg1 or options.parryDuration) or Constants.DEFAULT_PARRY_DURATION
+        targets, targets_count = Parry.collect_alive_targets(camera, options)
+        payload_args = { parry_duration, cam_cf, targets, mouse_vec, is_vr }
+        payload_n = 5
+    end
+
+    local token = tostring(options.token or Constants.DEFAULT_TOKEN)
+    if Constants.TAMPER_CODES[token] then
+        warn('WARNING: explicit opts.token=' .. token .. " is an anti-tamper trap code ([CODE HSH-P1]); expected clean token is 'OK'.")
+    end
+
+    local dry_run = (options.dryRun == true)
+    local key32: buffer
+    if dry_run then
+        local pure_key = Utils.xor_buffers_pure(k1_buf, k2_buf)
+        if not pure_key or not Utils.is_buffer(pure_key) then
+            return Parry.abort('xorBuffersPure(k1, k2) failed')
+        end
+        key32 = pure_key
+    else
+        local ok_key, key_res = pcall(xor_buf, k1_buf, k2_buf)
+        if not ok_key or not Utils.is_buffer(key_res) then
+            return Parry.abort('xorBuf(k1, k2) failed: ' .. tostring(key_res))
+        end
+        key32 = key_res
+    end
+
+    local prev_seq = tonumber(rawget(box_seq, seq_idx or 4)) or 0
+    local next_seq = prev_seq + 1
+    local ts = math.floor(Services.Workspace:GetServerTimeNow() * 100)
+
+    local ok_ser, ser = pcall(serialize_args, table_unpack(payload_args, 1, payload_n))
+    if not ok_ser or type(ser) ~= 'string' then
+        return Parry.abort('serializeArgs failed: ' .. tostring(ser))
+    end
+
+    local ok_msg, msg = pcall(fmt_msg, next_seq, ts, token, ser)
+    if not ok_msg or type(msg) ~= 'string' then
+        return Parry.abort('fmtMsg failed: ' .. tostring(msg))
+    end
+
+    local ok_digest, digest32 = pcall(blake2s_mac, key32, msg)
+    if not ok_digest or not Utils.is_buffer(digest32) then
+        return Parry.abort('blake2sMac failed: ' .. tostring(digest32))
+    end
+
+    local ok_mac, mac = pcall(to_base32, digest32)
+    if not ok_mac or type(mac) ~= 'string' then
+        return Parry.abort('toBase32 failed: ' .. tostring(mac))
+    end
+
+    local r32: buffer? = nil
+    local new_k1: buffer? = nil
+    if not dry_run then
+        local ok_rand, rand_res = pcall(rand_buf, 32)
+        if not ok_rand or not Utils.is_buffer(rand_res) then
+            return Parry.abort('randBuf(32) failed: ' .. tostring(rand_res))
+        end
+        r32 = rand_res
+
+        local ok_new_k1, k1_res = pcall(xor_buf, key32, rand_res)
+        if not ok_new_k1 or not Utils.is_buffer(k1_res) then
+            return Parry.abort('xorBuf(key32, r32) rotation failed: ' .. tostring(k1_res))
+        end
+        new_k1 = k1_res
+    end
+
+    local header_args, header_count, header_source = Parry.pack_header_args(refs.reorder, next_seq, ts, mac, ser)
+    local total_arg_count = header_count + payload_n
+    local fire_args = table_create(total_arg_count)
+
+    for i = 1, header_count do
+        fire_args[i] = header_args[i]
+    end
+    for i = 1, payload_n do
+        fire_args[header_count + i] = payload_args[i]
+    end
+
+    local input_report_sync: InputSyncResult? = nil
+    local fire_ok = false
+    local fire_err: any = nil
+    local remote_full_name = Utils.get_full_name_safe(remote) or remote.Name
+
+    local prev_k1_hex = Utils.buffer_to_hex(k1_buf)
+    local prev_k2_hex = Utils.buffer_to_hex(k2_buf)
+
+    if not dry_run then
+        fire_ok, fire_err = pcall(function()
+            remote:FireServer(table_unpack(fire_args, 1, total_arg_count))
+        end)
+
+        if fire_ok then
+            rawset(box_seq, seq_idx or 4, next_seq)
+            rawset(box_k1, k1_idx or 4, new_k1)
+            rawset(box_k2, k2_idx or 4, r32)
+
+            RuntimeState.parry_count += 1
+            RuntimeState.last_parry_clock = os.clock()
+
+            if options.syncInputReport ~= false then
+                input_report_sync = InputSync.sync_block_input_report(refs)
+            end
+        end
+    end
+
+    local res: ParryResult = {
+        ok = if dry_run then true else fire_ok,
+        dryRun = dry_run,
+        reason = options.reason or 'manual',
+        mode = if use_ball2 then 'UseBall2(3-arg)' else 'Standard(5-arg)',
+        useBall2 = use_ball2,
+        useBall2Source = use_ball2_source,
+        remoteName = remote.Name,
+        remoteFullName = remote_full_name,
+        seq = next_seq,
+        prevSeq = prev_seq,
+        ts = ts,
+        token = token,
+        mac = mac,
+        msg = msg,
+        escapedMsg = Utils.escape_printable(msg),
+        serialized = ser,
+        escapedSerialized = Utils.escape_printable(ser),
+        key32Hex = Utils.buffer_to_hex(key32),
+        prevK1Hex = prev_k1_hex,
+        prevK2Hex = prev_k2_hex,
+        nextK1Hex = if new_k1 then Utils.buffer_to_hex(new_k1) else prev_k1_hex,
+        nextK2Hex = if r32 then Utils.buffer_to_hex(r32) else prev_k2_hex,
+        headerCount = header_count,
+        headerSource = header_source,
+        headerArgs = header_args,
+        totalArgCount = total_arg_count,
+        payloadN = payload_n,
+        payloadArgs = payload_args,
+        parryDuration = parry_duration,
+        targetsCount = targets_count,
+        mouseVec = mouse_vec,
+        mouseSource = mouse_source,
+        camCF = cam_cf,
+        lookRayCF = look_ray_cf,
+        isVR = is_vr,
+        inputReportSync = input_report_sync,
+        fireOk = fire_ok,
+        fireErr = if fire_err then tostring(fire_err) else nil,
+    }
+
+    Display.print_parry_summary(res, targets)
+    RuntimeState.last_parry_result = res
+    return res
+end
+
+local Lifecycle = {}
+
+function Lifecycle.get_state(): StateSnapshot
+    local refs = RuntimeState.cached_refs
+    local live_seq = if refs and refs.boxSeq then select(1, Utils.read_box(refs.boxSeq)) else nil
+    local k1_buf = if refs and refs.boxK1 then select(1, Utils.read_box(refs.boxK1)) else nil
+    local k2_buf = if refs and refs.boxK2 then select(1, Utils.read_box(refs.boxK2)) else nil
+    local remote = if refs and refs.remoteBox then select(1, Utils.read_box(refs.remoteBox)) else nil
+
+    return {
+        initialized = not RuntimeState.destroyed,
+        destroyed = RuntimeState.destroyed,
+        parryCount = RuntimeState.parry_count,
+        lastParryClock = RuntimeState.last_parry_clock,
+        lastExtract = RuntimeState.last_extract,
+        lastParryResult = RuntimeState.last_parry_result,
+        connectionCount = #RuntimeState.connections,
+        liveSeq = live_seq,
+        liveK1Hex = Utils.buffer_to_hex(k1_buf),
+        liveK2Hex = Utils.buffer_to_hex(k2_buf),
+        liveKey32Hex = Utils.buffer_to_hex(Utils.xor_buffers_pure(k1_buf, k2_buf)),
+        remoteName = if Utils.type_of_safe(remote) == 'Instance' then (remote :: Instance).Name else nil,
+        jobId = game.JobId,
+    }
+end
+
+function Lifecycle.destroy()
+    if RuntimeState.destroyed then
+        return
+    end
+
+    RuntimeState.destroyed = true
+    RuntimeState.clear_connections()
+
+    if rawget(env, 'RemoteTesting') == RuntimeState.api then
+        rawset(env, 'RemoteTesting', nil)
+    end
+
+end
+
+function Lifecycle.should_auto_print(): boolean
+    local env_opts = rawget(env, 'RemoteTestingOpts') or rawget(env, 'RemoteTestingConfig')
+    if type(env_opts) == 'table' and env_opts.autoPrint ~= nil then
+        return env_opts.autoPrint == true
+    end
+    return true
+end
+
+function Lifecycle.is_auto_fire_suppressed(): boolean
+    if rawget(env, 'RemoteTesting_NoAutoParry') == true
+        or rawget(env, 'REMOTE_TESTING_NO_AUTO_PARRY') == true
+        or rawget(env, 'RemoteTestingNoAutoFire') == true
+        or rawget(env, 'RemoteTesting_AutoParry') == false
+    then
+        return true
+    end
+
+    local env_opts = rawget(env, 'RemoteTestingOpts') or rawget(env, 'RemoteTestingConfig')
+    if type(env_opts) == 'table' then
+        return env_opts.autoParry == false or env_opts.autoFire == false or env_opts.suppressAutoFire == true
+    end
+
+    return false
+end
+
+function Lifecycle.is_initial_dry_run(): boolean
+    if rawget(env, 'RemoteTesting_DryRun') == true then
+        return true
+    end
+
+    local env_opts = rawget(env, 'RemoteTestingOpts') or rawget(env, 'RemoteTestingConfig')
+    return type(env_opts) == 'table' and env_opts.dryRun == true
+end
+
+function Lifecycle.bind_hotkey()
+    RuntimeState.add_connection(Services.UserInputService.InputBegan:Connect(function(input: InputObject, game_processed: boolean)
+        if game_processed or RuntimeState.destroyed then
+            return
+        end
+        if input.KeyCode ~= Enum.KeyCode.F6 then
+            return
+        end
+
+        local ok, err = pcall(Parry.execute, { reason = 'Hotkey_F6' })
+        if not ok then
+            warn('Hotkey_F6 error: ' .. tostring(err))
+        end
+    end))
+end
+
+function Lifecycle.init(): RemoteTestingApi
+    local api: RemoteTestingApi = {
+        Extract = PryInspector.extract,
+        PrintDetails = Display.print_details,
+        Parry = Parry.execute,
+        GetState = Lifecycle.get_state,
+        Destroy = Lifecycle.destroy,
+    }
+    RuntimeState.api = api
+    rawset(env, 'RemoteTesting', api)
+
+    -- hotkey and auto-parry are qzxp's job; Pry only provides the sender
+
+    local init_ok, init_info = pcall(PryInspector.extract)
+    if init_ok and type(init_info) == 'table' then
+        if Lifecycle.should_auto_print() then
+            local print_ok, print_err = pcall(Display.print_details, init_info)
+            if not print_ok then
+                warn('PrintDetails error: ' .. tostring(print_err))
+            end
+        end
+    else
+        warn('Initial Extract error: ' .. tostring(init_info))
+    end
+
+    if false then
+        local fire_ok, fire_err = false, nil
+        if not fire_ok then
+            warn('Initial Parry error: ' .. tostring(fire_err))
+        end
+    end
+
+    if RuntimeState.verbose then
+        print('Ready. F6 = Parry anywhere (even Lobby). API exposed at getgenv().RemoteTesting.')
+    end
+    return api
+end
+
+local function _pryStart() return Lifecycle.init() end
+
+    -- ------------------------------------------------- qzxp <-> Pry plumbing
+    -- qzxp's parry key: Pry keys its payload with the PRY module's own key
+    -- material, so the identity here only has to be a stable, non-empty string.
+    _key = function(uid, mode)
+        return 'PRY'
+    end
+
+    -- nil while the resolved references are incomplete, which keeps every send
+    -- site's existing abort behaviour (no remote -> no send -> no false success).
+    _pryRemote = function()
+        local ok, refs = pcall(PryLocator.resolve_refs, false)
+        if ok and refs and refs.remoteBox then
+            local raw = Utils.read_box(refs.remoteBox)
+            if raw then return raw end
+        end
+        return nil
+    end
+
+    -- Everything the old payload carried, in Pry's own terms:
+    --   rcf   -> camCF        ed -> targets        mouse -> mouseVec
+    _prySend = function(rcf, ed, mouse)
+        local opts = {reason = 'qzxp'}
+        if typeof(rcf) == 'CFrame' then opts.camCF = rcf end
+        if type(ed) == 'table' then opts.targets = ed end
+        if type(mouse) == 'table' and mouse[1] and mouse[2] then
+            opts.mouseVec = {mouse[1], mouse[2]}
+        end
+        local ok, res = pcall(Parry.execute, opts)
+        if not ok or type(res) ~= 'table' then
+            Life.report('Pry: ' .. tostring(res))
+            return false
+        end
+        if not res.ok then
+            Life.report('Pry: ' .. tostring(res.error or 'send failed'))
+            return false
+        end
+        return true
+    end
+
+    task.defer(function()
+        if not Life.current() then return end
+        local ok, err = pcall(_pryStart)
+        if not ok then Life.report('Pry init: ' .. tostring(err)) return end
+        _remote = _pryRemote()
+        _args = {'parry', LocalPlayer.UserId}
+        if _remote then
+            notify({Title = 'PRY', Content = 'Protocol resolved', Duration = 4})
+        else
+            notify({Title = 'PRY', Content = 'Not resolved', Duration = 6})
+        end
+    end)
+end
+-- =================== end PRY protocol backend (spliced) ===================
 
 local SwordAPI = ReplicatedStorage:WaitForChild("Shared", 9e9):WaitForChild("SwordAPI", 9e9)
 local swordModuleInstance = ReplicatedStorage:WaitForChild("Shared", 9e9):WaitForChild("ReplicatedInstances", 9e9):WaitForChild("Swords", 9e9)
@@ -2777,15 +4863,15 @@ local function applyParryLock(rcf, mouse, ball)
 end
 
 local function sendPreparedParry(rcf, ed, mouse, ball)
-    if not Det.alive or not _remote or not _args or not _tokenFound then return false end
-    if typeof(rcf) ~= "CFrame" or type(ed) ~= "table" or type(mouse) ~= "table" then return false end
+    if not Det.alive then Life.report('send skipped: not alive') return false end
+    if typeof(rcf) ~= "CFrame" or type(ed) ~= "table" or type(mouse) ~= "table" then
+        Life.report('send skipped: bad payload ' .. typeof(rcf) .. '/' .. type(ed) .. '/' .. type(mouse))
+        return false
+    end
     rcf, mouse = applyParryLock(rcf, mouse, ball)
-
-    local token = _tokenize(_args[2])
-    if token == "" then return false end
-    return pcall(function()
-        _remote:FireServer(_args[1], _args[2], token, 0.5, rcf, ed, mouse, false)
-    end)
+    if not _remote then _remote = _pryRemote() end
+    if not _remote then return false end
+    return _prySend(rcf, ed, mouse)
 end
 local function fireRemote(ball)
     if not ball or not ball.Parent then return false end
@@ -3110,7 +5196,7 @@ local function apByMouse(aliveChildren)
     _apTarget.current = bestModel
     return bestModel
 end
-local function apGetCurveCF()
+local function apGetCurveCF(_fireBall)
     local cam  = Workspace.CurrentCamera or Camera
     if not cam then return CFrame.new() end
     local cf   = cam.CFrame
@@ -3126,7 +5212,7 @@ local function apGetCurveCF()
     local tp        = _apTarget.current and _apTarget.current.PrimaryPart
     local targetPos = tp and tp.Position
     if not targetPos then
-        local ball = apFirstBall()
+        local ball = _fireBall or apFirstBall()
         if ball then
             local z = ball:FindFirstChild("zoomies")
             if z then
@@ -3171,8 +5257,12 @@ local function apGetCurveCF()
     return cf
 end
 local _apFireCount = 0
-local function apFire()
+-- every in-range threatening ball seen by the current apCheck scan
+-- one table, not four locals: this chunk sits right under Luau's 200 register cap
+local _apTrack = {n = 0, best = nil, bestT = math.huge, list = {}}
+local function apFire(ball)
     if not Det.alive or _apFireCount >= 8 then return false end
+    if not _remote then _remote = _pryRemote() end
     if not _remote or not _args or not _tokenFound then return false end
     local inArena = ArenaAim.active()
     local aliveChildren
@@ -3185,7 +5275,7 @@ local function apFire()
     end
     local cam = Workspace.CurrentCamera or Camera
     if not cam then return false end
-    local rcf = inArena and cam.CFrame or apGetCurveCF()
+    local rcf = inArena and cam.CFrame or apGetCurveCF(ball)
     local targetPart = not inArena and _apTarget.current and _apTarget.current.PrimaryPart
     local mp
     if inArena then
@@ -3216,12 +5306,10 @@ local function apFire()
             end
         end
     end
-    rcf, mp = applyParryLock(rcf, mp, apFirstBall())
-    local token = _tokenize(_args[2])
-    if token == "" then return false end
-    local ok = pcall(function()
-        _remote:FireServer(_args[1], _args[2], token, 0.5, rcf, ed, mp, false)
-    end)
+    rcf, mp = applyParryLock(rcf, mp, ball or apFirstBall())
+    if not _remote then _remote = _pryRemote() end
+    if not _remote then return false end
+    local ok = _prySend(rcf, ed, mp)
     if not ok then return false end
     _apFireCount += 1
     task.delay(0.5, function()
@@ -3382,6 +5470,10 @@ local function apCheck()
     local runtime  = Workspace:FindFirstChild("Runtime")
     local tornado  = runtime and runtime:FindFirstChild("Tornado")
     local tornadoT = tornado and (tornado:GetAttribute("TornadoTime") or 1)
+    local trk = _apTrack
+    for i = 1, trk.n do trk.list[i] = nil end
+    trk.n = 0
+    trk.best, trk.bestT = nil, math.huge
     for _, ball in ipairs(balls) do
         if not ball then continue end
         local z = ball:FindFirstChild("zoomies")
@@ -3391,24 +5483,33 @@ local function apCheck()
         local dist   = (pos - apPosition(ball)).Magnitude
         if ball:FindFirstChild("AeroDynamicSlashVFX") then
             ball.AeroDynamicSlashVFX:Destroy()
-            _apState.AerodynamicTime = now
+            if target == _lpName then
+                _apState.AerodynamicTime = now
+            end
         end
+        if target ~= _lpName then continue end
         if tornado and now - _apState.AerodynamicTime < tornadoT + 0.314159 then
             return
         end
         if firstTarget == _lpName and apCurved(ball) then
             continue
         end
-        if target == _lpName
-           and dist <= AP.radius(spd) then
-            if apFire() then
-                _apLastFire = os.clock()
-                _apDebounce = true
-                _apUntilAt  = now + 1
-                if AnimFix_AP then PlaySingleParryAnimation() end
-                return
+        if dist <= AP.radius(spd) then
+            local tti = spd > 0 and dist / spd or math.huge
+            trk.n += 1
+            trk.list[trk.n] = {ball = ball, t = tti, d = dist, s = spd}
+            if tti < trk.bestT then
+                trk.best, trk.bestT = ball, tti
             end
         end
+    end
+    -- one parry per animation, so commit to the ball that arrives first
+    if trk.best and apFire(trk.best) then
+        _apLastFire = os.clock()
+        _apDebounce = true
+        _apUntilAt  = now + 1
+        if AnimFix_AP then PlaySingleParryAnimation() end
+        return
     end
 end
 CombatLoops.register("AP", function()
@@ -3773,25 +5874,22 @@ do
 
     local function MacroBurst(fires)
         if not Det.alive or type(fires) ~= "number" or fires < 1 then return false end
+        if not _remote then _remote = _pryRemote() end
         if not _remote or not _args or not _tokenFound or not _token then return false end
         local data = macroParryData
         if not data or typeof(data.CFrame) ~= "CFrame"
             or type(data.Positions) ~= "table" or type(data.Mouse) ~= "table" then return false end
-        local okTok, token = pcall(Tokenize, _args[2])
-        if not okTok or type(token) ~= "string" or token == "" then return false end
-        return pcall(function()
-            local remote = _remote
-            local a1 = _args[1]
-            local a2 = _args[2]
-            local cframe = data.CFrame
-            local pos = data.Positions
-            local mouse = data.Mouse
-
-            cframe, mouse = applyParryLock(cframe, mouse, getBall())
-            for _ = 1, fires do
-                remote:FireServer(a1, a2, token, 0.5, cframe, pos, mouse, false)
-            end
-        end)
+        local a1 = _args[1]
+        local a2 = _args[2]
+        local cframe = data.CFrame
+        local pos = data.Positions
+        local mouse = data.Mouse
+        cframe, mouse = applyParryLock(cframe, mouse, getBall())
+        local sent = 0
+        for _ = 1, fires do
+            if _prySend(cframe, pos, mouse) then sent += 1 end
+        end
+        return sent > 0
     end
 
     CombatLoops.register("Spam", function(dt)
